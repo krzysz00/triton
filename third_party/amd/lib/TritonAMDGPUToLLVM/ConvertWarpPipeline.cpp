@@ -1251,7 +1251,8 @@ public:
     // The mfma-valu co-execution model is validated on gfx950 only.
     patternInline.add<InlineWarpPipelineExecuteRegionPattern>(
         &getContext(), moduleAllocation, gfxArch.getValue(),
-        /*supportsMFMAVALU=*/isaFamily == triton::amdgpu::ISAFamily::CDNA4);
+        /*supportsMFMAVALU=*/targetInfo.getTargetFeatures().has(
+            llvm::AMDGPU::FEAT_GFX950_INSTS));
 
     if (failed(applyPatternsGreedily(m, std::move(patternFor))))
       return signalPassFailure();

@@ -149,22 +149,17 @@ Value TargetInfo::ballot(RewriterBase &rewriter, Location loc, Type type,
 Value TargetInfo::getGlobalTimer(RewriterBase &rewriter, Location loc) const {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   Value timer;
-  switch (getISAFamily()) {
-  case ISAFamily::RDNA3:
-  case ISAFamily::RDNA4m:
-  case ISAFamily::RDNA4:
-  case ISAFamily::CDNA5: {
+  // gfx11 removed s_memrealtime.
+  if (!targetFeatures.has(llvm::AMDGPU::FEAT_S_MEMREALTIME) &&
+      targetFeatures.has(llvm::AMDGPU::FEAT_GFX11_INSTS)) {
     Value msg = b.i32_val(/*MSG_RTN_GET_REALTIME=*/131);
     timer = LLVM::createLLVMIntrinsicCallOp(
                 rewriter, loc, "llvm.amdgcn.s.sendmsg.rtn.i64", i64_ty, {msg})
                 .getResult(0);
-    break;
-  }
-  default:
+  } else {
     timer = LLVM::createLLVMIntrinsicCallOp(
                 rewriter, loc, "llvm.amdgcn.s.memrealtime", i64_ty, {})
                 .getResult(0);
-    break;
   }
   // The clock generator runs at 100 MHz, so each tick is 10 ns.
   return b.mul(timer, b.i64_val(10));
@@ -229,47 +224,36 @@ void TargetInfo::releaseBeforeAtomicBarrier(Location loc,
   // still have in flight could become visible after the atomic.
   if (scope == MemSyncScope::CTA)
     return;
-  switch (getISAFamily()) {
-  case ISAFamily::CDNA2:
-  case ISAFamily::CDNA3:
-  case ISAFamily::CDNA4:
+  // The wait encodings are per generation; no LLVM feature names the counters.
+  const ROCDL::TargetInfo &info = targetFeatures.getTargetInfo();
+  if (info.isGeneration(9)) {
     // Only wait for this wave's writes to reach L2 (s_waitcnt vmcnt(0); the
     // gfx9 encoding leaves expcnt and lgkmcnt at their maximum). The atomic's
     // own release, issued after the barrier, then writes back L2 once for all
     // waves; a release fence here would repeat that writeback in every wave.
     ROCDL::SWaitcntOp::create(rewriter, loc, /*bitfield=*/0x0F70);
     return;
-  case ISAFamily::CDNA5:
-  case ISAFamily::RDNA4:
+  }
+  if (info.has(llvm::AMDGPU::FEAT_GFX12_INSTS)) {
     // Same as above with gfx12 counters: wait for this wave's stores, and let
     // the atomic's release write back L2 (global_wb) once for all waves.
     ROCDL::WaitStorecntOp::create(rewriter, loc, /*count=*/0);
     return;
-  case ISAFamily::RDNA3:
-  case ISAFamily::RDNA4m: {
-    // gfx11 has no store-counter wait intrinsic. Its releases never write
-    // back L2, so an agent-scope release lowers to just the vmcnt/vscnt waits
-    // at every scope. Agent scope also keeps this fence distinct from the
-    // workgroup fences around the barrier: InstCombine merges adjacent fences
-    // of equal scope and ordering regardless of their MMRA tags, which would
-    // drop this one.
-    auto fence = LLVM::FenceOp::create(
-        rewriter, loc, LLVM::AtomicOrdering::release, /*syncscope=*/"agent");
-    Attribute globalMMRA =
-        rewriter.getAttr<LLVM::MMRATagAttr>("amdgpu-synchronize-as", "global");
-    fence->setDiscardableAttr(LLVM::LLVMDialect::getMmraAttrName(), globalMMRA);
-    return;
   }
-  default: {
-    auto fence =
-        LLVM::FenceOp::create(rewriter, loc, LLVM::AtomicOrdering::release,
-                              getAtomicSyncScope(scope));
-    Attribute globalMMRA =
-        rewriter.getAttr<LLVM::MMRATagAttr>("amdgpu-synchronize-as", "global");
-    fence->setDiscardableAttr(LLVM::LLVMDialect::getMmraAttrName(), globalMMRA);
-    return;
-  }
-  }
+  StringRef syncScope = getAtomicSyncScope(scope);
+  // gfx11 has no store-counter wait intrinsic. Its releases never write back
+  // L2, so an agent-scope release lowers to just the vmcnt/vscnt waits at
+  // every scope. Agent scope also keeps this fence distinct from the workgroup
+  // fences around the barrier: InstCombine merges adjacent fences of equal
+  // scope and ordering regardless of their MMRA tags, which would drop this
+  // one.
+  if (info.isGeneration(11))
+    syncScope = "agent";
+  auto fence = LLVM::FenceOp::create(rewriter, loc,
+                                     LLVM::AtomicOrdering::release, syncScope);
+  Attribute globalMMRA =
+      rewriter.getAttr<LLVM::MMRATagAttr>("amdgpu-synchronize-as", "global");
+  fence->setDiscardableAttr(LLVM::LLVMDialect::getMmraAttrName(), globalMMRA);
 }
 
 void TargetInfo::clusterBarrier(Location loc, RewriterBase &rewriter,
@@ -348,7 +332,7 @@ Value TargetInfo::loadDShared(RewriterBase &rewriter, Location loc, Value ptr,
 
 Value TargetInfo::shuffleXor(RewriterBase &rewriter, Location loc, Value val,
                              int i) const {
-  return LLVM::AMD::shuffleXor(loc, rewriter, val, i, getISAFamily());
+  return LLVM::AMD::shuffleXor(loc, rewriter, val, i, targetFeatures);
 }
 
 std::pair<Value, Value> TargetInfo::shuffleUp(RewriterBase &rewriter,
@@ -377,12 +361,12 @@ std::pair<Value, Value> TargetInfo::shuffleDown(RewriterBase &rewriter,
 
 Value TargetInfo::shuffleIdx(RewriterBase &rewriter, Location loc, Value val,
                              int i) const {
-  return LLVM::AMD::shuffleIdx(loc, rewriter, val, i, getISAFamily());
+  return LLVM::AMD::shuffleIdx(loc, rewriter, val, i, targetFeatures);
 }
 
 Value TargetInfo::shuffleIdx(RewriterBase &rewriter, Location loc, Value val,
                              Value i) const {
-  return LLVM::AMD::shuffleIdx(loc, rewriter, val, i, getISAFamily());
+  return LLVM::AMD::shuffleIdx(loc, rewriter, val, i, targetFeatures);
 }
 
 Value TargetInfo::permute(RewriterBase &rewriter, Location loc, Value a,
@@ -493,7 +477,8 @@ static Value permuteAndReduce(RewriterBase &rewriter, Location loc,
 //   step 4: apply reduction to get the final results
 static bool warpReduceSwap16or32(RewriterBase &rewriter, Location loc,
                                  SmallVector<Value> &acc, triton::ReduceOp op,
-                                 unsigned reduceLaneIdMask) {
+                                 unsigned reduceLaneIdMask,
+                                 const amdgpu::TargetFeatures &features) {
   Operation *reduxOp = op.getSingleCombiner();
   if (!reduxOp)
     return false;
@@ -501,6 +486,9 @@ static bool warpReduceSwap16or32(RewriterBase &rewriter, Location loc,
   bool mfma32Case = reduceLaneIdMask == 32;
   bool mfma16Case = reduceLaneIdMask == (16 | 32);
   if (!(mfma32Case || mfma16Case))
+    return false;
+  if (!features.supportsPermlane32Swap() ||
+      (mfma16Case && !features.supportsPermlane16Swap()))
     return false;
 
   Value val = acc[0];
@@ -528,8 +516,8 @@ bool TargetInfo::warpReduce(RewriterBase &rewriter, Location loc,
                             unsigned /*broadcastLaneIdMask*/) const {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
 
-  if (getISAFamily() == ISAFamily::CDNA4 &&
-      warpReduceSwap16or32(rewriter, loc, acc, op, reduceLaneIdMask))
+  if (warpReduceSwap16or32(rewriter, loc, acc, op, reduceLaneIdMask,
+                           targetFeatures))
     return true;
 
   if (reduceLaneIdMask != (getWarpSize() - 1))
@@ -832,6 +820,7 @@ unsigned TargetInfo::getReductionTreeArity(Operation *combinerOp) const {
 
 std::pair<mlir::triton::gpu::LocalMemOpTile, mlir::triton::gpu::LocalMemOpTile>
 TargetInfo::getSharedLdStTiles(int32_t vecBitwidth) const {
+  // A microarchitectural cost model LLVM does not describe, so keyed by family.
   switch (getISAFamily()) {
   case ISAFamily::CDNA3:
   case ISAFamily::RDNA3:
