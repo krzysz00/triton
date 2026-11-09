@@ -58,7 +58,6 @@ public:
   static std::optional<TargetFeatures> tryFromModuleOp(ModuleOp moduleOp);
 
   StringRef getArch() const;
-  StringRef getBaseArch() const;
 
   ISAFamily getISAFamily() const;
 
@@ -123,7 +122,6 @@ private:
   static constexpr char kTargetPrefix[] = "hip:";
 
   std::string arch;
-  std::string baseArch;
   ::mlir::ROCDL::TargetInfo info;
   ISAFamily isaFamily;
 };
