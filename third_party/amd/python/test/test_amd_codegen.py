@@ -1,3 +1,5 @@
+import re
+
 import pytest
 
 import triton
@@ -285,3 +287,42 @@ def test_gfx1250_tl_dot_fp16_acc(a_dtype, b_dtype, k_dim):
         operands = b_ty + "_" + a_ty
     assert f"v_wmma_f16_16x16x{k_dim}_{operands}" in amdgcn
     assert "v_wmma_f32_" not in amdgcn
+
+
+@triton.jit
+def _copy_kernel(src_ptr, dst_ptr, n, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < n
+    tl.store(dst_ptr + offsets, tl.load(src_ptr + offsets, mask=mask), mask=mask)
+
+
+def _compile_copy(arch, monkeypatch):
+    monkeypatch.setenv("TRITON_ALWAYS_COMPILE", "1")
+    info = compiler.amd.get_target_info(arch)
+    src = triton.compiler.ASTSource(_copy_kernel, {"src_ptr": "*fp32", "dst_ptr": "*fp32", "n": "i32"}, {"BLOCK": 64})
+    return triton.compile(src=src, target=GPUTarget("hip", arch, info["warp_size"]))
+
+
+def _amdgcn_target(k):
+    return re.search(r'\.amdgcn_target "([^"]+)"', k.asm["amdgcn"]).group(1)
+
+
+# Only targets with xnack on/off modes get a modifier.
+@pytest.mark.parametrize("arch, target_suffix", [
+    ("gfx942", "gfx942:xnack+"),
+    ("gfx950", "gfx950:xnack+"),
+    ("gfx942:xnack-", "gfx942:xnack+"),
+    ("gfx942:sramecc+:xnack-", "gfx942:sramecc+:xnack+"),
+    ("gfx1250", "gfx1250"),
+    ("gfx1100", "gfx1100"),
+])
+def test_asan_requests_xnack(arch, target_suffix, monkeypatch, capfd):
+    monkeypatch.setenv("TRITON_ENABLE_ASAN", "1")
+    k = _compile_copy(arch, monkeypatch)
+    xnack = target_suffix.endswith(":xnack+")
+    flag = re.search(r'!\{i32 \d+, !"amdgpu.xnack", i32 (\d+)\}', k.asm["llir"])
+    assert (flag is not None and flag.group(1) == "1") == xnack
+    assert "+xnack" not in k.asm["llir"]
+    assert _amdgcn_target(k).endswith("-" + target_suffix)
+    assert k.asm["hsaco"]
+    assert "not a recognized feature" not in capfd.readouterr().err
