@@ -9,6 +9,10 @@
 #include <optional>
 #include <string>
 
+namespace mlir::triton {
+enum class RMWOp : uint32_t;
+} // namespace mlir::triton
+
 namespace mlir::triton::amdgpu {
 
 // WMMA table tags: LLVM's feature names, plus one for the gfx1250-strict
@@ -97,6 +101,7 @@ public:
   bool supportsClusterLoadBitWidth(int bitWidth) const;
 
   bool supportsBufferAtomicRMW() const;
+  bool supportsBufferAtomicRMWOp(RMWOp op) const;
   bool supportsBufferAtomicFadd(Type elementType) const;
   bool supportsBufferAtomicFMinMax(Type elementType) const;
   int32_t getBufferAtomicCachePolicy(bool hasUsers) const;
@@ -120,6 +125,8 @@ public:
 
 private:
   static constexpr char kTargetPrefix[] = "hip:";
+
+  bool atomicsSafeOnFineGrainedMemory() const;
 
   std::string arch;
   ::mlir::ROCDL::TargetInfo info;
